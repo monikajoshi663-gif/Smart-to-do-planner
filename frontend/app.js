@@ -1,14 +1,20 @@
 import {
+  addDays,
   buildRuleBasedExplanation,
   createSeedTasks,
   generateICS,
   generatePlan,
   getLocalTodayISO,
   validateTaskInput,
-} from '/shared/planner.js';
+} from './planner.js';
+import { API_BASE_URL } from './config.js';
 
 const TASKS_STORAGE_KEY = 'smart_todo_tasks_v1';
 const SETTINGS_STORAGE_KEY = 'smart_todo_settings_v1';
+const MAX_NL_LENGTH = 300;
+const AI_DEBOUNCE_MS = 800;
+
+let lastAiActionAt = 0;
 
 const state = {
   tasks: [],
@@ -20,6 +26,7 @@ const state = {
   filters: {
     status: 'all',
     priority: 'all',
+    atRiskOnly: false,
   },
   plan: null,
   explanation: null,
@@ -27,11 +34,13 @@ const state = {
 
 // DOM references
 const aiStatusPill = document.getElementById('ai-status-pill');
+const aiStatusText = document.getElementById('ai-status-text');
 const resetDemoBtn = document.getElementById('reset-demo-btn');
 const exportIcsBtn = document.getElementById('export-ics-btn');
 const exportPdfBtn = document.getElementById('export-pdf-btn');
 
 const nextTaskContent = document.getElementById('next-task-content');
+const completeNextBtn = document.getElementById('complete-next-btn');
 const progressSummary = document.getElementById('progress-summary');
 const riskSummary = document.getElementById('risk-summary');
 const progressTrack = document.querySelector('.progress-track');
@@ -40,6 +49,7 @@ const openHoursMeta = document.getElementById('open-hours-meta');
 const daysNeededMeta = document.getElementById('days-needed-meta');
 
 const nlInput = document.getElementById('nl-input');
+const nlCharCount = document.getElementById('nl-char-count');
 const nlParseBtn = document.getElementById('nl-parse-btn');
 const nlFeedback = document.getElementById('nl-feedback');
 
@@ -50,6 +60,7 @@ const taskIdInput = document.getElementById('task-id');
 const taskTitleInput = document.getElementById('task-title');
 const taskDescInput = document.getElementById('task-description');
 const taskPriorityInput = document.getElementById('task-priority');
+const prioritySegment = document.getElementById('priority-segment');
 const taskEffortInput = document.getElementById('task-effort');
 const taskDeadlineInput = document.getElementById('task-deadline');
 const aiSuggestBtn = document.getElementById('ai-suggest-btn');
@@ -57,9 +68,12 @@ const formFeedback = document.getElementById('form-feedback');
 const saveTaskBtn = document.getElementById('save-task-btn');
 
 const dailyHoursInput = document.getElementById('daily-hours');
+const dailyHoursRange = document.getElementById('daily-hours-range');
+const dailyHoursBadge = document.getElementById('daily-hours-badge');
 const applyBufferInput = document.getElementById('apply-buffer');
 const workingDaysGroup = document.getElementById('working-days-group');
 
+const filterRiskBtn = document.getElementById('filter-risk-btn');
 const filterStatus = document.getElementById('filter-status');
 const filterPriority = document.getElementById('filter-priority');
 const taskListEl = document.getElementById('task-list');
@@ -69,6 +83,7 @@ const explanationSourceBadge = document.getElementById('explanation-source-badge
 const explanationSummary = document.getElementById('explanation-summary');
 const explanationTips = document.getElementById('explanation-tips');
 const scheduleGrid = document.getElementById('schedule-grid');
+const toastContainer = document.getElementById('toast-container');
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -79,9 +94,50 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
+function showToast(message, type = 'info', durationMs = 3800) {
+  const toast = document.createElement('div');
+  toast.className = `toast toast-${type}`;
+  toast.innerHTML = `
+    <span>${escapeHtml(message)}</span>
+    <button type="button" class="toast-close" aria-label="Dismiss notification">×</button>
+  `;
+  toast.querySelector('.toast-close').addEventListener('click', () => toast.remove());
+  toastContainer.appendChild(toast);
+  setTimeout(() => toast.remove(), durationMs);
+}
+
 function setFeedback(el, message, type = '') {
   el.textContent = message;
   el.className = `helper-text ${type}`.trim();
+}
+
+function clearFieldErrors() {
+  for (const fieldName of ['title', 'priority', 'effort', 'deadline', 'daily-hours']) {
+    const wrapper = document.getElementById(`field-${fieldName}`);
+    const errEl = document.getElementById(`err-${fieldName}`);
+    if (wrapper) wrapper.classList.remove('has-error');
+    if (errEl) errEl.textContent = '';
+  }
+}
+
+function applyFieldErrors(fieldErrors = {}) {
+  for (const [key, msg] of Object.entries(fieldErrors)) {
+    const wrapper = document.getElementById(`field-${key}`);
+    const errEl = document.getElementById(`err-${key}`);
+    if (wrapper) wrapper.classList.add('has-error');
+    if (errEl) errEl.textContent = msg;
+  }
+}
+
+async function fetchJson(path, options = {}) {
+  const url = path.startsWith('http') ? path : `${API_BASE_URL}${path}`;
+  const response = await fetch(url, options);
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(`Server returned unexpected response (${response.status}).`);
+  }
+  const data = await response.json();
+  return { status: response.status, ok: response.ok, data };
 }
 
 function loadState() {
@@ -91,6 +147,8 @@ function loadState() {
       const parsed = JSON.parse(rawTasks);
       if (Array.isArray(parsed)) {
         state.tasks = parsed;
+      } else {
+        throw new Error('Corrupted task list');
       }
     } else {
       state.tasks = createSeedTasks(getLocalTodayISO());
@@ -98,6 +156,7 @@ function loadState() {
     }
   } catch {
     state.tasks = createSeedTasks(getLocalTodayISO());
+    showToast('Recovered default tasks after reading invalid local data.', 'warning');
   }
 
   try {
@@ -105,7 +164,10 @@ function loadState() {
     if (rawSettings) {
       const parsed = JSON.parse(rawSettings);
       state.settings = {
-        dailyHours: Number(parsed.dailyHours) > 0 ? Number(parsed.dailyHours) : 6,
+        dailyHours:
+          Number(parsed.dailyHours) > 0 && Number(parsed.dailyHours) <= 24
+            ? Number(parsed.dailyHours)
+            : 6,
         workingDays:
           Array.isArray(parsed.workingDays) && parsed.workingDays.length > 0
             ? parsed.workingDays
@@ -119,15 +181,33 @@ function loadState() {
 }
 
 function saveTasks() {
-  localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(state.tasks));
+  try {
+    localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(state.tasks));
+  } catch {
+    showToast('Could not save tasks to browser storage.', 'error');
+  }
 }
 
 function saveSettings() {
-  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings));
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings));
+  } catch {
+    showToast('Could not save settings to browser storage.', 'error');
+  }
+}
+
+function syncPriorityButtons(value) {
+  taskPriorityInput.value = value;
+  for (const btn of prioritySegment.querySelectorAll('.seg-btn')) {
+    btn.classList.toggle('active', btn.dataset.priority === value);
+  }
 }
 
 function syncSettingsUI() {
-  dailyHoursInput.value = String(state.settings.dailyHours);
+  const hrs = state.settings.dailyHours;
+  dailyHoursInput.value = String(hrs);
+  dailyHoursRange.value = String(Math.min(16, Math.max(1, hrs)));
+  dailyHoursBadge.textContent = `${hrs}h/day`;
   applyBufferInput.checked = state.settings.applyBuffer;
   const activeSet = new Set(state.settings.workingDays);
   for (const checkbox of workingDaysGroup.querySelectorAll('input[type="checkbox"]')) {
@@ -139,6 +219,13 @@ function priorityBadgeClass(priority) {
   if (priority === 'High') return 'badge-high';
   if (priority === 'Medium') return 'badge-medium';
   return 'badge-low';
+}
+
+function formatDueCountdown(daysLeft) {
+  if (daysLeft < 0) return `${Math.abs(daysLeft)}d overdue`;
+  if (daysLeft === 0) return 'Due today';
+  if (daysLeft === 1) return 'Due tomorrow';
+  return `In ${daysLeft}d`;
 }
 
 function formatDayLabel(dateStr, todayStr) {
@@ -172,12 +259,14 @@ function renderOverview() {
   const { nextTask, stats, schedule } = state.plan;
 
   if (nextTask) {
+    completeNextBtn.classList.remove('hidden');
+    completeNextBtn.dataset.id = nextTask.id;
     nextTaskContent.innerHTML = `
       <div class="next-task-row">
         <div>
           <div class="next-task-title">${escapeHtml(nextTask.title)}</div>
           <div class="small muted">
-            Due ${escapeHtml(nextTask.deadline)} · ${nextTask.plannedEffort}h estimated · Score ${nextTask.score}
+            ${escapeHtml(formatDueCountdown(nextTask.daysLeft))} (${escapeHtml(nextTask.deadline)}) · ${nextTask.plannedEffort}h · Score ${nextTask.score}
           </div>
         </div>
         <div class="next-task-badges">
@@ -188,7 +277,9 @@ function renderOverview() {
       </div>
     `;
   } else {
-    nextTaskContent.innerHTML = '<p class="muted">All caught up! Add a task to start planning.</p>';
+    completeNextBtn.classList.add('hidden');
+    delete completeNextBtn.dataset.id;
+    nextTaskContent.innerHTML = '<p class="muted">All caught up! Add a task to generate your next focus block.</p>';
   }
 
   progressSummary.textContent = `${stats.completedCount} / ${stats.totalCount} tasks done (${stats.completionRate}%)`;
@@ -218,20 +309,32 @@ function renderTaskList() {
     if (state.filters.priority !== 'all' && task.priority !== state.filters.priority) {
       return false;
     }
+    if (state.filters.atRiskOnly && (task.status === 'completed' || !task.isAtRisk)) {
+      return false;
+    }
     return true;
   });
 
   if (filtered.length === 0) {
-    taskListEl.innerHTML = '<p class="muted">No tasks match the current filters.</p>';
+    taskListEl.innerHTML = `
+      <div class="empty-state">
+        No tasks match the current filters. Try clearing filters or adding a new task.
+      </div>
+    `;
     return;
   }
 
   taskListEl.innerHTML = filtered
     .map((task) => {
       const isDone = task.status === 'completed';
-      const itemClasses = ['task-item'];
+      const priorityClass = `priority-${String(task.priority || 'medium').toLowerCase()}`;
+      const itemClasses = ['task-item', priorityClass];
       if (isDone) itemClasses.push('completed');
       if (!isDone && task.isAtRisk) itemClasses.push('at-risk');
+
+      const scoreTooltip = !isDone && task.components
+        ? `P=${task.components.P}, U=${task.components.U}, E=${task.components.E}`
+        : '';
 
       return `
         <div class="${itemClasses.join(' ')}" data-task-id="${escapeHtml(task.id)}">
@@ -248,15 +351,16 @@ function renderTaskList() {
               <div class="task-title-row">
                 <span class="task-title">${escapeHtml(task.title)}</span>
                 <span class="badge ${priorityBadgeClass(task.priority)}">${escapeHtml(task.priority)}</span>
-                ${!isDone ? `<span class="badge badge-score">Score ${task.score}</span>` : ''}
+                ${!isDone ? `<span class="badge badge-score" title="${escapeHtml(scoreTooltip)}">Score ${task.score}</span>` : ''}
+                ${!isDone ? `<span class="badge badge-due">${escapeHtml(formatDueCountdown(task.daysLeft))}</span>` : ''}
                 ${!isDone && task.isOverdue ? '<span class="badge badge-overdue">Overdue</span>' : ''}
                 ${!isDone && task.isAtRisk ? '<span class="badge badge-risk">At Risk</span>' : ''}
               </div>
               ${task.description ? `<p class="task-desc">${escapeHtml(task.description)}</p>` : ''}
               <div class="task-meta">
-                <span>Deadline: ${escapeHtml(task.deadline)}</span>
+                <span>Due: ${escapeHtml(task.deadline)}</span>
                 <span>Effort: ${task.effort}h${!isDone && state.settings.applyBuffer ? ` (${task.plannedEffort}h buffered)` : ''}</span>
-                ${!isDone && task.lastScheduledDay ? `<span>Finishes: ${escapeHtml(task.lastScheduledDay)}</span>` : ''}
+                ${!isDone && task.lastScheduledDay ? `<span>Scheduled finish: ${escapeHtml(task.lastScheduledDay)}</span>` : ''}
               </div>
             </div>
           </div>
@@ -273,70 +377,89 @@ function renderTaskList() {
 function renderSchedule() {
   const { schedule, today } = state.plan;
   if (schedule.length === 0) {
-    scheduleGrid.innerHTML = '<p class="muted">No open tasks to schedule.</p>';
+    scheduleGrid.innerHTML = '<div class="empty-state">No open tasks to schedule.</div>';
     return;
   }
 
   scheduleGrid.innerHTML = schedule
-    .map(
-      (day) => `
-      <div class="day-card">
-        <div class="day-card-header">
-          <span class="day-title">${escapeHtml(formatDayLabel(day.date, today))}</span>
-          <span class="day-hours">${day.usedHours} / ${day.capacityHours}h</span>
+    .map((day) => {
+      const pct = Math.min(100, Math.round((day.usedHours / day.capacityHours) * 100));
+      const isToday = day.date === today;
+      return `
+        <div class="day-card ${isToday ? 'is-today' : ''}">
+          <div class="day-card-header">
+            <span class="day-title">${escapeHtml(formatDayLabel(day.date, today))}</span>
+            <span class="day-hours">${day.usedHours} / ${day.capacityHours}h (${pct}%)</span>
+          </div>
+          <div class="day-cap-bar"><div class="day-cap-fill" style="width:${pct}%"></div></div>
+          ${day.items
+            .map((item) => {
+              const pClass = `priority-${String(item.priority || 'medium').toLowerCase()}`;
+              return `
+                <div class="slice-item ${pClass} ${item.isAtRisk ? 'at-risk' : ''}">
+                  <div class="slice-top">
+                    <span>${escapeHtml(item.title)}${item.isSplit ? ` (Part ${item.partIndex}/${item.totalParts})` : ''}</span>
+                    <span class="slice-hrs">${item.hours}h</span>
+                  </div>
+                  <div class="slice-meta">
+                    <span>${escapeHtml(item.priority)} · Due ${escapeHtml(item.deadline)}</span>
+                    ${item.isAtRisk ? '<strong style="color:#e11d48">At Risk</strong>' : '<span>On track</span>'}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
         </div>
-        ${day.items
-          .map(
-            (item) => `
-            <div class="slice-item ${item.isAtRisk ? 'at-risk' : ''}">
-              <div class="slice-top">
-                <span>${escapeHtml(item.title)}${item.isSplit ? ` (Part ${item.partIndex}/${item.totalParts})` : ''}</span>
-                <span>${item.hours}h</span>
-              </div>
-              <div class="slice-meta">
-                <span>${escapeHtml(item.priority)} · Due ${escapeHtml(item.deadline)}</span>
-                ${item.isAtRisk ? '<strong style="color:#be123c">At Risk</strong>' : '<span>On track</span>'}
-              </div>
-            </div>
-          `
-          )
-          .join('')}
-      </div>
-    `
-    )
+      `;
+    })
     .join('');
 }
 
 function renderExplanation() {
   const exp = state.explanation || buildRuleBasedExplanation(state.plan);
-  explanationSourceBadge.textContent =
-    exp.source === 'gemini' ? 'Gemini AI Summary' : 'Rule-Based Summary';
+  if (exp.source === 'gemini') {
+    explanationSourceBadge.textContent = 'Gemini AI Summary';
+  } else if (exp.source === 'cache') {
+    explanationSourceBadge.textContent = 'Cached AI Summary';
+  } else {
+    explanationSourceBadge.textContent = 'Rule-Based Summary';
+  }
   explanationSummary.textContent = exp.summary;
   explanationTips.innerHTML = (exp.tips || [])
     .map((tip) => `<li>${escapeHtml(tip)}</li>`)
     .join('');
 }
 
+function updateCharCounter() {
+  if (!nlCharCount) return;
+  const len = nlInput.value.length;
+  nlCharCount.textContent = `${len}/${MAX_NL_LENGTH}`;
+  nlCharCount.classList.toggle('near-limit', len >= 260);
+}
+
 function resetForm() {
+  clearFieldErrors();
   taskIdInput.value = '';
   taskTitleInput.value = '';
   taskDescInput.value = '';
-  taskPriorityInput.value = 'Medium';
+  syncPriorityButtons('Medium');
   taskEffortInput.value = '';
   taskDeadlineInput.value = getLocalTodayISO();
   formHeading.textContent = 'Add Task';
   saveTaskBtn.textContent = 'Add to Planner';
   cancelEditBtn.classList.add('hidden');
   setFeedback(formFeedback, '');
+  updateCharCounter();
 }
 
 function startEditTask(taskId) {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
+  clearFieldErrors();
   taskIdInput.value = task.id;
   taskTitleInput.value = task.title;
   taskDescInput.value = task.description || '';
-  taskPriorityInput.value = task.priority;
+  syncPriorityButtons(task.priority);
   taskEffortInput.value = String(task.effort);
   taskDeadlineInput.value = task.deadline;
   formHeading.textContent = 'Edit Task';
@@ -346,66 +469,120 @@ function startEditTask(taskId) {
   taskTitleInput.focus();
 }
 
+function canTriggerAiAction() {
+  const now = Date.now();
+  if (now - lastAiActionAt < AI_DEBOUNCE_MS) {
+    return false;
+  }
+  lastAiActionAt = now;
+  return true;
+}
+
 async function checkHealth() {
   try {
-    const res = await fetch('/api/health');
-    const data = await res.json();
+    const { data } = await fetchJson('/api/health');
+    aiStatusPill.classList.remove('ready', 'offline');
     if (data.geminiConfigured) {
-      aiStatusPill.textContent = `AI Ready (${data.model})`;
-      aiStatusPill.classList.add('ready');
+      const rem = data.dailyBudget?.remaining ?? '—';
+      const lim = data.dailyBudget?.limit ?? '—';
+      if (rem === 0) {
+        aiStatusText.textContent = `AI Limit Reached (${lim}/${lim}) — Manual Mode`;
+        aiStatusPill.classList.add('offline');
+      } else {
+        aiStatusText.textContent = `AI Ready (${data.model} · ${rem}/${lim} left)`;
+        aiStatusPill.classList.add('ready');
+      }
     } else {
-      aiStatusPill.textContent = 'Manual Fallback Mode (No API Key)';
+      aiStatusText.textContent = 'Manual Fallback Mode (No API Key)';
       aiStatusPill.classList.add('offline');
     }
   } catch {
-    aiStatusPill.textContent = 'Manual Fallback Mode';
+    aiStatusPill.classList.remove('ready');
+    aiStatusText.textContent = 'Offline / Manual Fallback Mode';
     aiStatusPill.classList.add('offline');
   }
 }
 
-// Event handlers
+// Event Listeners
+nlInput.addEventListener('input', updateCharCounter);
+
+document.querySelectorAll('.chip-btn[data-sample]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    nlInput.value = btn.dataset.sample || '';
+    updateCharCounter();
+    nlParseBtn.click();
+  });
+});
+
+prioritySegment.addEventListener('click', (e) => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  syncPriorityButtons(btn.dataset.priority ?? '');
+});
+
+document.querySelectorAll('.mini-chip[data-effort]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    taskEffortInput.value = btn.dataset.effort;
+    clearFieldErrors();
+  });
+});
+
+document.querySelectorAll('.mini-chip[data-days]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    taskDeadlineInput.value = addDays(getLocalTodayISO(), Number(btn.dataset.days));
+    clearFieldErrors();
+  });
+});
+
 nlParseBtn.addEventListener('click', async () => {
+  if (!canTriggerAiAction()) return;
   const text = nlInput.value.trim();
   if (!text) {
     setFeedback(nlFeedback, 'Type a task description first.', 'error');
+    nlInput.focus();
+    return;
+  }
+  if (text.length > MAX_NL_LENGTH) {
+    setFeedback(nlFeedback, `Keep natural-language input under ${MAX_NL_LENGTH} characters.`, 'error');
     return;
   }
 
   nlParseBtn.disabled = true;
+  nlParseBtn.textContent = 'Parsing…';
   setFeedback(nlFeedback, 'Parsing with Gemini…');
 
   try {
-    const res = await fetch('/api/parse-task', {
+    const { data } = await fetchJson('/api/parse-task', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, today: getLocalTodayISO() }),
     });
-    const data = await res.json();
 
     if (data.ok && data.task) {
+      clearFieldErrors();
       taskTitleInput.value = data.task.title;
       taskDescInput.value = data.task.description || '';
-      taskPriorityInput.value = data.task.priority;
+      syncPriorityButtons(data.task.priority);
       taskDeadlineInput.value = data.task.deadline;
       taskEffortInput.value = String(data.task.effort);
-      setFeedback(nlFeedback, 'Form pre-filled by Gemini! Review and click Add to Planner.', 'success');
+      const via = data.cached ? 'cached result' : 'Gemini';
+      setFeedback(nlFeedback, `Pre-filled via ${via}. Review and click Add to Planner.`, 'success');
+      showToast(`Parsed "${data.task.title}" (${via})`, 'success');
     } else {
-      taskTitleInput.value = text;
-      setFeedback(
-        nlFeedback,
-        data.error || 'Gemini unavailable — copied text to Title so you can finish manually.',
-        'error'
-      );
+      taskTitleInput.value = text.slice(0, 200);
+      const msg = data.error || 'Gemini unavailable — copied text to Title for manual entry.';
+      setFeedback(nlFeedback, msg, 'error');
+      showToast(msg, 'warning');
     }
-  } catch {
-    taskTitleInput.value = text;
-    setFeedback(
-      nlFeedback,
-      'Could not reach server — copied text to Title for manual entry.',
-      'error'
-    );
+  } catch (err) {
+    taskTitleInput.value = text.slice(0, 200);
+    const msg = `Server unreachable (${err.message}). Copied text to Title for manual entry.`;
+    setFeedback(nlFeedback, msg, 'error');
+    showToast(msg, 'error');
   } finally {
     nlParseBtn.disabled = false;
+    nlParseBtn.textContent = 'Parse';
+    checkHealth();
   }
 });
 
@@ -417,17 +594,22 @@ nlInput.addEventListener('keydown', (e) => {
 });
 
 aiSuggestBtn.addEventListener('click', async () => {
+  if (!canTriggerAiAction()) return;
+  clearFieldErrors();
   const title = taskTitleInput.value.trim();
   if (!title) {
-    setFeedback(formFeedback, 'Enter a task title first so AI can suggest priority & effort.', 'error');
+    applyFieldErrors({ title: 'Enter a task title first so AI can suggest priority & effort.' });
+    setFeedback(formFeedback, 'Enter a task title first.', 'error');
+    taskTitleInput.focus();
     return;
   }
 
   aiSuggestBtn.disabled = true;
+  aiSuggestBtn.textContent = '✦ Suggesting…';
   setFeedback(formFeedback, 'Asking Gemini for priority & effort suggestions…');
 
   try {
-    const res = await fetch('/api/suggest-task', {
+    const { data } = await fetchJson('/api/suggest-task', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -437,38 +619,44 @@ aiSuggestBtn.addEventListener('click', async () => {
         today: getLocalTodayISO(),
       }),
     });
-    const data = await res.json();
     const s = data.suggestion;
 
     if (s) {
       if (!taskPriorityInput.value) {
-        taskPriorityInput.value = s.priority;
+        syncPriorityButtons(s.priority);
       }
       if (!taskEffortInput.value) {
         taskEffortInput.value = String(s.effort);
       }
-      const prefix = data.ok ? 'Gemini suggested' : 'Fallback suggested';
+      const prefix = data.ok ? (data.cached ? 'Cached suggestion' : 'Gemini suggested') : 'Fallback suggested';
       setFeedback(
         formFeedback,
-        `${prefix}: ${s.priority} priority, ${s.effort}h (${s.reason})`,
-        data.ok ? 'success' : ''
+        `${prefix}: ${s.priority} priority, ${s.effort}h — ${s.reason}`,
+        data.ok ? 'success' : 'error'
       );
+      if (!data.ok) {
+        showToast(data.error || 'AI unavailable; applied fallback defaults.', 'warning');
+      }
     }
   } catch {
-    if (!taskPriorityInput.value) taskPriorityInput.value = 'Medium';
+    if (!taskPriorityInput.value) syncPriorityButtons('Medium');
     if (!taskEffortInput.value) taskEffortInput.value = '1';
-    setFeedback(formFeedback, 'AI unavailable — filled default Medium priority and 1h.', 'error');
+    setFeedback(formFeedback, 'Server unreachable — filled default Medium priority and 1h.', 'error');
+    showToast('AI suggestion fell back to default Medium / 1h.', 'warning');
   } finally {
     aiSuggestBtn.disabled = false;
+    aiSuggestBtn.textContent = '✦ AI Suggest Priority & Effort';
+    checkHealth();
   }
 });
 
 taskForm.addEventListener('submit', (e) => {
   e.preventDefault();
+  clearFieldErrors();
   const existingId = taskIdInput.value.trim();
   const existingTask = existingId ? state.tasks.find((t) => t.id === existingId) : null;
 
-  const { valid, errors, normalized } = validateTaskInput({
+  const { valid, errors, fieldErrors, normalized } = validateTaskInput({
     id: existingId || undefined,
     title: taskTitleInput.value,
     description: taskDescInput.value,
@@ -480,24 +668,38 @@ taskForm.addEventListener('submit', (e) => {
   });
 
   if (!valid) {
-    setFeedback(formFeedback, errors.join(' '), 'error');
+    applyFieldErrors(fieldErrors);
+    setFeedback(formFeedback, errors[0], 'error');
     return;
   }
 
   if (existingTask) {
     state.tasks = state.tasks.map((t) => (t.id === existingId ? normalized : t));
+    showToast(`Updated "${normalized.title}".`, 'success');
   } else {
     state.tasks.push(normalized);
+    showToast(`Added "${normalized.title}" to planner.`, 'success');
   }
 
   saveTasks();
   resetForm();
   nlInput.value = '';
+  updateCharCounter();
   setFeedback(nlFeedback, '');
   recomputeAndRender();
 });
 
 cancelEditBtn.addEventListener('click', resetForm);
+
+completeNextBtn.addEventListener('click', () => {
+  const id = completeNextBtn.dataset.id;
+  if (!id) return;
+  const target = state.tasks.find((t) => t.id === id);
+  state.tasks = state.tasks.map((t) => (t.id === id ? { ...t, status: 'completed' } : t));
+  saveTasks();
+  recomputeAndRender();
+  if (target) showToast(`Completed "${target.title}"!`, 'success');
+});
 
 taskListEl.addEventListener('click', (e) => {
   const target = e.target.closest('[data-action]');
@@ -506,19 +708,33 @@ taskListEl.addEventListener('click', (e) => {
   const id = target.dataset.id;
 
   if (action === 'toggle') {
+    const current = state.tasks.find((t) => t.id === id);
     state.tasks = state.tasks.map((t) =>
       t.id === id ? { ...t, status: t.status === 'completed' ? 'open' : 'completed' } : t
     );
     saveTasks();
     recomputeAndRender();
+    if (current) {
+      const nextStatus = current.status === 'completed' ? 'reopened' : 'completed';
+      showToast(`Marked "${current.title}" as ${nextStatus}.`, 'success');
+    }
   } else if (action === 'edit') {
     startEditTask(id);
   } else if (action === 'delete') {
+    const current = state.tasks.find((t) => t.id === id);
     state.tasks = state.tasks.filter((t) => t.id !== id);
     if (taskIdInput.value === id) resetForm();
     saveTasks();
     recomputeAndRender();
+    if (current) showToast(`Deleted "${current.title}".`, 'info');
   }
+});
+
+filterRiskBtn.addEventListener('click', () => {
+  state.filters.atRiskOnly = !state.filters.atRiskOnly;
+  filterRiskBtn.classList.toggle('active-filter', state.filters.atRiskOnly);
+  filterRiskBtn.setAttribute('aria-pressed', String(state.filters.atRiskOnly));
+  renderTaskList();
 });
 
 filterStatus.addEventListener('change', () => {
@@ -531,13 +747,21 @@ filterPriority.addEventListener('change', () => {
   renderTaskList();
 });
 
-dailyHoursInput.addEventListener('change', () => {
-  const val = Number(dailyHoursInput.value);
-  state.settings.dailyHours = Number.isFinite(val) && val > 0 ? val : 6;
-  dailyHoursInput.value = String(state.settings.dailyHours);
+function updateDailyHours(rawValue) {
+  clearFieldErrors();
+  const val = Number(rawValue);
+  if (!Number.isFinite(val) || val < 0.5 || val > 24) {
+    applyFieldErrors({ 'daily-hours': 'Daily hours must be between 0.5 and 24.' });
+    return;
+  }
+  state.settings.dailyHours = val;
+  syncSettingsUI();
   saveSettings();
   recomputeAndRender();
-});
+}
+
+dailyHoursInput.addEventListener('change', () => updateDailyHours(dailyHoursInput.value));
+dailyHoursRange.addEventListener('input', () => updateDailyHours(dailyHoursRange.value));
 
 applyBufferInput.addEventListener('change', () => {
   state.settings.applyBuffer = applyBufferInput.checked;
@@ -550,9 +774,9 @@ workingDaysGroup.addEventListener('change', () => {
     Number(el.value)
   );
   if (selected.length === 0) {
-    // Prevent empty working days set
     workingDaysGroup.querySelector('input[value="1"]').checked = true;
     state.settings.workingDays = [1];
+    showToast('At least one working day is required.', 'warning');
   } else {
     state.settings.workingDays = selected;
   }
@@ -561,27 +785,34 @@ workingDaysGroup.addEventListener('change', () => {
 });
 
 explainPlanBtn.addEventListener('click', async () => {
+  if (!canTriggerAiAction()) return;
   explainPlanBtn.disabled = true;
+  explainPlanBtn.textContent = '✦ Explaining…';
   explanationSummary.textContent = 'Generating explanation with Gemini…';
   explanationTips.innerHTML = '';
 
   try {
-    const res = await fetch('/api/explain-plan', {
+    const { data } = await fetchJson('/api/explain-plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ plan: state.plan }),
     });
-    const data = await res.json();
     state.explanation = {
       summary: data.summary,
       tips: data.tips || [],
       source: data.source || 'rule-based',
     };
+    if (data.notice) {
+      showToast(data.notice, 'warning');
+    }
   } catch {
     state.explanation = buildRuleBasedExplanation(state.plan);
+    showToast('Server unreachable — showing rule-based plan summary.', 'warning');
   } finally {
     renderExplanation();
     explainPlanBtn.disabled = false;
+    explainPlanBtn.textContent = '✦ Explain Plan with AI';
+    checkHealth();
   }
 });
 
@@ -597,10 +828,15 @@ resetDemoBtn.addEventListener('click', () => {
   syncSettingsUI();
   resetForm();
   recomputeAndRender();
+  showToast('Restored seeded demo tasks.', 'info');
 });
 
 exportIcsBtn.addEventListener('click', () => {
-  const ics = generateICS(state.plan?.schedule || []);
+  if (!state.plan?.schedule?.length) {
+    showToast('No scheduled tasks to export.', 'warning');
+    return;
+  }
+  const ics = generateICS(state.plan.schedule);
   const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -610,6 +846,7 @@ exportIcsBtn.addEventListener('click', () => {
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
+  showToast('Exported schedule as .ics calendar file.', 'success');
 });
 
 exportPdfBtn.addEventListener('click', () => {

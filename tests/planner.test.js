@@ -9,7 +9,7 @@ import {
   generatePlan,
   scoreTask,
   validateTaskInput,
-} from '../shared/planner.js';
+} from '../backend/services/planner.js';
 
 const TODAY = '2026-11-29';
 
@@ -147,7 +147,7 @@ test('generatePlan skips non-working days and ignores completed tasks in schedul
   assert.equal(plan.stats.completionRate, 50);
 });
 
-test('validateTaskInput rejects empty title and non-positive effort', () => {
+test('validateTaskInput rejects empty title, negative effort, and excessive effort with fieldErrors', () => {
   const bad = validateTaskInput({
     title: '   ',
     priority: 'High',
@@ -156,6 +156,17 @@ test('validateTaskInput rejects empty title and non-positive effort', () => {
   });
   assert.equal(bad.valid, false);
   assert.equal(bad.errors.length, 2);
+  assert.ok(bad.fieldErrors.title);
+  assert.ok(bad.fieldErrors.effort);
+
+  const huge = validateTaskInput({
+    title: 'Huge task',
+    priority: 'High',
+    deadline: TODAY,
+    effort: 999,
+  });
+  assert.equal(huge.valid, false);
+  assert.ok(huge.fieldErrors.effort.includes('500'));
 
   const good = validateTaskInput({
     title: 'Write tests',
@@ -166,6 +177,19 @@ test('validateTaskInput rejects empty title and non-positive effort', () => {
   assert.equal(good.valid, true);
   assert.equal(good.normalized.title, 'Write tests');
   assert.equal(good.normalized.effort, 1.5);
+});
+
+test('generatePlan safely handles malformed task entries without crashing', () => {
+  const plan = generatePlan(
+    [
+      null,
+      { id: 'bad-1', title: '', priority: 'Invalid', deadline: 'not-a-date', effort: -3 },
+    ],
+    { today: 'bad-today', dailyHours: 6 }
+  );
+  assert.equal(plan.scoredTasks.length, 1);
+  assert.equal(plan.scoredTasks[0].title, 'Untitled task');
+  assert.equal(plan.scoredTasks[0].priority, 'Medium');
 });
 
 test('generatePlan schedules 100 tasks well under 1 second', () => {

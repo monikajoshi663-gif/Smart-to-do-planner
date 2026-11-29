@@ -89,12 +89,27 @@ export function diffDays(fromStr, toStr) {
 }
 
 /**
+ * Checks whether a YYYY-MM-DD string is a valid calendar date.
+ * @param {string} dateStr
+ * @returns {boolean}
+ */
+export function isValidISODate(dateStr) {
+  try {
+    parseISODate(dateStr);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validates and normalizes a task input object.
  * @param {object} input
- * @returns {{ valid: boolean, errors: string[], normalized: object|null }}
+ * @returns {{ valid: boolean, errors: string[], fieldErrors: Record<string, string>, normalized: object|null }}
  */
 export function validateTaskInput(input) {
   const errors = [];
+  const fieldErrors = {};
   const title = typeof input?.title === 'string' ? input.title.trim() : '';
   const description = typeof input?.description === 'string' ? input.description.trim() : '';
   const priority = input?.priority;
@@ -103,31 +118,42 @@ export function validateTaskInput(input) {
   const status = input?.status === 'completed' ? 'completed' : 'open';
 
   if (!title) {
-    errors.push('Title is required.');
+    fieldErrors.title = 'Title is required.';
+    errors.push(fieldErrors.title);
+  } else if (title.length > 200) {
+    fieldErrors.title = 'Title must be 200 characters or fewer.';
+    errors.push(fieldErrors.title);
   }
+
   if (!PRIORITY_WEIGHTS[priority]) {
-    errors.push('Priority must be High, Medium, or Low.');
+    fieldErrors.priority = 'Priority must be High, Medium, or Low.';
+    errors.push(fieldErrors.priority);
   }
+
   if (!deadline) {
-    errors.push('Deadline is required.');
-  } else {
-    try {
-      parseISODate(deadline);
-    } catch {
-      errors.push('Deadline must be a valid YYYY-MM-DD date.');
-    }
+    fieldErrors.deadline = 'Deadline is required.';
+    errors.push(fieldErrors.deadline);
+  } else if (!isValidISODate(deadline)) {
+    fieldErrors.deadline = 'Deadline must be a valid YYYY-MM-DD date.';
+    errors.push(fieldErrors.deadline);
   }
+
   if (!Number.isFinite(effort) || effort <= 0) {
-    errors.push('Estimated effort must be greater than 0 hours.');
+    fieldErrors.effort = 'Estimated effort must be greater than 0 hours.';
+    errors.push(fieldErrors.effort);
+  } else if (effort > 500) {
+    fieldErrors.effort = 'Estimated effort cannot exceed 500 hours per task.';
+    errors.push(fieldErrors.effort);
   }
 
   if (errors.length > 0) {
-    return { valid: false, errors, normalized: null };
+    return { valid: false, errors, fieldErrors, normalized: null };
   }
 
   return {
     valid: true,
     errors: [],
+    fieldErrors: {},
     normalized: {
       id: input.id || `task-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       title,
@@ -190,9 +216,9 @@ function compareScoredTasks(a, b) {
  * @returns {object}
  */
 export function generatePlan(tasks, options = {}) {
-  const today = options.today || getLocalTodayISO();
+  const today = isValidISODate(options.today) ? options.today : getLocalTodayISO();
   const parsedDailyHours = Number(options.dailyHours);
-  const dailyHours = Number.isFinite(parsedDailyHours) && parsedDailyHours > 0 ? parsedDailyHours : 6;
+  const dailyHours = Number.isFinite(parsedDailyHours) && parsedDailyHours > 0 ? Math.min(parsedDailyHours, 24) : 6;
 
   const rawWorkingDays = Array.isArray(options.workingDays)
     ? options.workingDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
@@ -204,6 +230,7 @@ export function generatePlan(tasks, options = {}) {
   const completedTasks = [];
 
   for (const task of tasks || []) {
+    if (!task || typeof task !== 'object') continue;
     if (task.status === 'completed') {
       completedTasks.push({
         ...task,
@@ -214,7 +241,14 @@ export function generatePlan(tasks, options = {}) {
         lastScheduledDay: null,
       });
     } else {
-      openTasks.push(scoreTask(task, today));
+      const safeTask = {
+        ...task,
+        title: typeof task.title === 'string' && task.title.trim() ? task.title.trim() : 'Untitled task',
+        priority: PRIORITY_WEIGHTS[task.priority] ? task.priority : 'Medium',
+        deadline: isValidISODate(task.deadline) ? task.deadline : today,
+        effort: Number.isFinite(Number(task.effort)) && Number(task.effort) > 0 ? Number(task.effort) : 1,
+      };
+      openTasks.push(scoreTask(safeTask, today));
     }
   }
 
@@ -251,7 +285,9 @@ export function generatePlan(tasks, options = {}) {
     const plannedEffort = remainingEffort;
     const slices = [];
 
-    while (remainingEffort > 0.0001) {
+    let guard = 0;
+    while (remainingEffort > 0.0001 && guard < 3650) {
+      guard += 1;
       if (!currentDayPlan || currentDayPlan.remainingHours <= 0.0001) {
         currentDayPlan = advanceToNextWorkingDay();
       }
