@@ -379,7 +379,21 @@ test('Backend exposes CORS headers and frontend server serves standalone UI asse
     assert.equal(health.status, 200);
     assert.equal(health.headers.get('access-control-allow-origin'), '*');
 
-    for (const asset of ['/', '/styles.css', '/app.js', '/config.js', '/planner.js']) {
+    for (const asset of [
+      '/',
+      '/tokens.css',
+      '/styles.css',
+      '/app.js',
+      '/config.js',
+      '/planner.js',
+      '/components/icons.js',
+      '/components/Navbar.js',
+      '/components/StatCard.js',
+      '/components/TaskCard.js',
+      '/components/AddTaskPanel.js',
+      '/components/PlanView.js',
+      '/components/Toast.js',
+    ]) {
       const res = await fetch(`${frontendUrl}${asset}`);
       assert.equal(res.status, 200, `Expected 200 for ${asset}`);
     }
